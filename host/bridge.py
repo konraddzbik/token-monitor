@@ -135,17 +135,19 @@ def is_buddy_port(p):
 
 
 def find_ports():
-    return sorted(p.device for p in serial.tools.list_ports.comports() if is_buddy_port(p))
+    return sorted((p for p in serial.tools.list_ports.comports() if is_buddy_port(p)), key=lambda p: p.device)
 
 
-def open_port(dev):
-    # Open with DTR/RTS de-asserted: on boards with the classic auto-reset
-    # circuit (M5StickC, most UART-bridge ESP32 boards) asserting them would
-    # reset the chip or hold it in the bootloader.
+def open_port(p):
     ser = serial.Serial()
-    ser.port, ser.baudrate, ser.timeout, ser.write_timeout = dev, 115200, 0, 1
-    ser.dtr = False
-    ser.rts = False
+    ser.port, ser.baudrate, ser.timeout, ser.write_timeout = p.device, 115200, 0, 1
+    if p.vid != ESPRESSIF_VID:
+        # USB-UART bridge with the classic auto-reset circuit (M5StickC, ...):
+        # open with DTR/RTS de-asserted or the chip resets / enters the bootloader.
+        # Native-USB Espressif chips (USB Serial/JTAG) are the opposite: there
+        # de-asserting DTR while RTS is still up pulses reset, so keep defaults.
+        ser.dtr = False
+        ser.rts = False
     ser.open()
     return ser
 
@@ -173,11 +175,12 @@ def main():
     while True:
         if time.time() - last_scan > 2:
             last_scan = time.time()
-            for dev in find_ports():
+            for p in find_ports():
+                dev = p.device
                 if dev in devices:
                     continue
                 try:
-                    devices[dev] = {"ser": open_port(dev), "hello": False}
+                    devices[dev] = {"ser": open_port(p), "hello": False}
                     print("connected", dev, flush=True)
                 except (serial.SerialException, OSError) as e:
                     print("open failed", dev, e, flush=True)
