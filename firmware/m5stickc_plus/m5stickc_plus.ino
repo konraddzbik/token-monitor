@@ -5,6 +5,7 @@
  *
  * Controls:
  *   BtnA (big front "M5" button, G37) click   -> session list / scene
+ *   BtnA                              hold    -> next skin (remembered)
  *   BtnB (side button, G39)           click   -> brightness
  *   BtnB                              hold 1s -> sound on/off
  *   Power button (AXP192)             click   -> screen on/off  (hold 6s = power off)
@@ -16,9 +17,10 @@
 #include "board/ConfiguredSpiBoard.h"
 #include "driver/tft/Driver_ST7789.h"
 #include "panel/Panel_TFT.h"
+#include <Preferences.h>
 #include <ClaudeBuddy.h>
 
-#define FW_VERSION "1.1"
+#define FW_VERSION "1.2"
 
 // ---- M5StickC Plus wiring ----
 static constexpr int PIN_LCD_MOSI = 15, PIN_LCD_SCLK = 13, PIN_LCD_CS = 5, PIN_LCD_DC = 23, PIN_LCD_RST = 18;
@@ -97,23 +99,8 @@ void chirp(int f1, int f2) {
   tone(PIN_BUZZER, f2, 90);
 }
 
-struct Button {
-  int pin;
-  bool prev = true;
-  uint32_t downAt = 0;
-  bool held = false;
-  // returns 1 click, 2 hold(>=1s), 0 nothing
-  int poll() {
-    bool v = digitalRead(pin);
-    int r = 0;
-    if (!v && prev) { downAt = millis(); held = false; }
-    if (!v && !held && millis() - downAt > 1000) { held = true; r = 2; }
-    if (v && !prev && !held && millis() - downAt > 30) r = 1;
-    prev = v;
-    return r;
-  }
-};
-Button btnA{PIN_BTN_A}, btnB{PIN_BTN_B};
+buddy::Button btnA(PIN_BTN_A), btnB(PIN_BTN_B, 1000);
+Preferences prefs;
 
 void setup() {
   Serial.begin(115200);
@@ -127,6 +114,8 @@ void setup() {
   display.setRotation(1);  // landscape 240x135, M5 button on the left
   if (!fb.createSprite(display, display.width(), display.height())) Serial.println("sprite alloc failed");
   ui.begin(display.width(), display.height());
+  prefs.begin("buddy");
+  ui.setSkin(prefs.getUChar("skin", 0));
   setScreen(true);
   Serial.printf("HELLO buddy %s m5stickc_plus %dx%d\n", FW_VERSION, display.width(), display.height());
 }
@@ -136,14 +125,19 @@ void loop() {
   state.feed(Serial);
 
   int a = btnA.poll(), b = btnB.poll();
-  if (a == 1) {
+  if (a == buddy::Button::CLICK) {
     if (!screenOn) setScreen(true);
     else ui.toggleView();
+  } else if (a == buddy::Button::HOLD) {
+    setScreen(true);
+    ui.nextSkin();
+    prefs.putUChar("skin", ui.skin());
+    chirp(1600, 2000);
   }
-  if (b == 2) {
+  if (b == buddy::Button::HOLD) {
     soundOn = !soundOn;
     if (soundOn) chirp(1800, 2400);
-  } else if (b == 1) {
+  } else if (b == buddy::Button::CLICK) {
     brightIdx = (brightIdx + 1) % sizeof(brightLevels);
     setScreen(true);
   }

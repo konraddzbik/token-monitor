@@ -3,33 +3,19 @@
  *
  *  - BuddyState: parses the host line protocol (see host/bridge.py) and keeps
  *    session / status / message state.
- *  - BuddyUI<Canvas>: renders the scene (helper-bots "Bits"), header, footer and
- *    session list into any TFT_eSPI-style canvas (Seeed_Sprite, M5Canvas, ...).
+ *  - BuddyUI<Canvas>: renders scenery + characters (see BuddySkins.h), header,
+ *    footer and session list into any TFT_eSPI-style canvas (Seeed_Sprite, ...).
  *    Layout adapts to the canvas size (tested 320x172 and 240x135).
  *
  * A device sketch only does: hardware init, feed serial bytes to state.feed(),
- * map its buttons/touch to ui.toggleView(), call ui.render(canvas) and push
- * the canvas, and react to state.takeEvents() (wake screen, beep, LED...).
+ * map its buttons/touch to ui.toggleView() / ui.nextSkin(), call
+ * ui.render(canvas) and push the canvas, and react to ui.takeEvents().
  */
 #pragma once
 #include <Arduino.h>
+#include "BuddySkins.h"
 
 namespace buddy {
-
-static inline uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
-  return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
-}
-
-namespace col {
-static const uint16_t BG = rgb(10, 10, 14), SKY1 = rgb(16, 18, 40), SKY2 = rgb(52, 30, 62),
-                      GROUND = rgb(70, 48, 36), GROUND2 = rgb(96, 66, 46), ORANGE = rgb(217, 119, 87),
-                      ORANGE_D = rgb(160, 80, 56), ORANGE_L = rgb(240, 170, 140), VISOR = rgb(30, 26, 36),
-                      EYE = rgb(120, 240, 255), TEXT = rgb(240, 236, 228), DIM = rgb(140, 136, 150),
-                      GREEN = rgb(80, 220, 120), AMBER = rgb(255, 184, 40), RED = rgb(255, 70, 70),
-                      BLUE = rgb(90, 160, 255), BLUE_D = rgb(40, 80, 150), CRATE = rgb(196, 146, 84),
-                      CRATE_D = rgb(130, 90, 46), ROCK = rgb(120, 120, 134), PANEL = rgb(22, 22, 30),
-                      PANEL_LINE = rgb(40, 40, 52), GREY = rgb(110, 110, 120);
-}
 
 enum Event : uint8_t { EV_DONE = 1, EV_ATTENTION = 2, EV_STATUS = 4, EV_INFO = 8, EV_SESSIONS = 16 };
 
@@ -57,7 +43,6 @@ class BuddyState {
   Msg msg = {'i', "", 0};
   uint32_t lastRx = 0;
   bool everRx = false;
-  uint32_t sessionsVersion = 0;
 
   bool online() const { return everRx && millis() - lastRx < 6000; }
 
@@ -95,6 +80,7 @@ class BuddyState {
       case 'S':
         if (_nStaging < MAX_SESS) {
           Sess& s = _staging[_nStaging++];
+          memset(&s, 0, sizeof s);
           s.st = p[0];
           const char* q = p[0] && p[1] == '|' ? p + 2 : p + 1;
           copyField(s.proj, sizeof s.proj, q, &q);
@@ -105,7 +91,6 @@ class BuddyState {
         if (_nStaging != nSess || memcmp(sess, _staging, sizeof(Sess) * _nStaging) != 0) {
           memcpy(sess, _staging, sizeof(Sess) * _nStaging);
           nSess = _nStaging;
-          sessionsVersion++;
           _events |= EV_SESSIONS;
         }
         break;
@@ -143,6 +128,29 @@ class BuddyState {
   uint8_t _events = 0;
 };
 
+#ifdef ARDUINO_ARCH_ESP32
+/** Debounced active-low push button: poll() returns CLICK on release or HOLD once after holdMs. */
+struct Button {
+  enum { NONE = 0, CLICK = 1, HOLD = 2 };
+  int pin;
+  uint32_t holdMs;
+  bool prev = true, held = false;
+  uint32_t downAt = 0;
+  Button(int p, uint32_t hold = 800) : pin(p), holdMs(hold) {}
+  int poll() { return update(digitalRead(pin) == LOW); }
+  /** Feed any boolean "pressed" source (e.g. touch). */
+  int update(bool pressed) {
+    bool up = !pressed;
+    int r = NONE;
+    if (!up && prev) { downAt = millis(); held = false; }
+    if (!up && !held && millis() - downAt > holdMs) { held = true; r = HOLD; }
+    if (up && !prev && !held && millis() - downAt > 30) r = CLICK;
+    prev = up;
+    return r;
+  }
+};
+#endif
+
 template <class Canvas>
 class BuddyUI {
  public:
@@ -150,7 +158,7 @@ class BuddyUI {
 
   explicit BuddyUI(BuddyState& st) : s(st) {}
 
-  void begin(int w, int h, const char* hint = nullptr) {
+  void begin(int w, int h) {
     W = w;
     H = h;
     small = H < 160;
@@ -158,13 +166,22 @@ class BuddyUI {
     footH = small ? 40 : 54;
     footY = H - footH;
     groundY = footY - 14;
-    hdrFont = 2;
-    _hint = hint;
   }
 
   void toggleView() {
     view = view == VIEW_SCENE ? VIEW_LIST : VIEW_SCENE;
     viewSince = millis();
+  }
+
+  uint8_t skin() const { return _skin; }
+  const char* skinName() const { return THEMES[_skin].name; }
+  void setSkin(uint8_t k, bool announce = false) {
+    _skin = k % SKIN_COUNT;
+    if (announce) toastUntil = millis() + 1800;
+  }
+  void nextSkin() {
+    setSkin(_skin + 1, true);
+    view = VIEW_SCENE;
   }
 
   /** Call once per frame (~30 fps); also processes events for animations. */
@@ -179,9 +196,10 @@ class BuddyUI {
 
     bool online = s.online();
     if (view == VIEW_SCENE) {
-      drawSky(c);
+      drawScenery(c, _skin, W, hdrH, groundY, footY, frameNo);
       drawBots(c, online);
       drawConfetti(c);
+      drawToast(c);
       drawFooter(c, online);
     } else {
       drawList(c, online);
@@ -212,14 +230,26 @@ class BuddyUI {
   };
 
   BuddyState& s;
-  int W = 320, H = 172, hdrH = 22, footH = 54, footY = 118, groundY = 104, hdrFont = 2;
+  int W = 320, H = 172, hdrH = 22, footH = 54, footY = 118, groundY = 104;
   bool small = false;
-  const char* _hint = nullptr;
-  uint32_t frameNo = 0, viewSince = 0, flashUntil = 0, confettiUntil = 0;
+  uint8_t _skin = SKIN_BITS;
+  uint32_t frameNo = 0, viewSince = 0, flashUntil = 0, confettiUntil = 0, toastUntil = 0;
   uint8_t _pendingEvents = 0;
   Bot bots[BuddyState::MAX_SESS];
   int nBots = 0;
   Particle parts[40];
+
+  const Theme& theme() const { return THEMES[_skin]; }
+
+  // which working animations move around (the rest stay in place)
+  bool walks(int task) const {
+    switch (_skin) {
+      case SKIN_BITS: return task != 1;
+      case SKIN_BLOBS: return task == 0;
+      case SKIN_BOOS: return task == 0;
+      default: return false;
+    }
+  }
 
   // ---------- model ----------
   void rebuildBots() {
@@ -249,14 +279,6 @@ class BuddyUI {
                   random(-120, -20) / 60.0f, cs[i % 4], true};
   }
 
-  static uint16_t stateColor(char st) { return st == 'w' ? col::GREEN : st == 'a' ? col::AMBER : col::GREY; }
-
-  static uint16_t blend(uint16_t a, uint16_t b, int t, int n) {  // t/n of the way a->b
-    int r1 = (a >> 11) & 31, g1 = (a >> 5) & 63, b1 = a & 31;
-    int r2 = (b >> 11) & 31, g2 = (b >> 5) & 63, b2 = b & 31;
-    return (uint16_t)(((r1 + (r2 - r1) * t / n) << 11) | ((g1 + (g2 - g1) * t / n) << 5) | (b1 + (b2 - b1) * t / n));
-  }
-
   const char* apiLabel(uint16_t* c) const {
     const char* i = s.apiInd;
     if (!strcmp(i, "none")) { *c = col::GREEN; return "API OK"; }
@@ -282,7 +304,8 @@ class BuddyUI {
 
   void drawHeader(Canvas& c, bool online) {
     bool flash = millis() < flashUntil && ((millis() / 250) & 1);
-    c.fillRect(0, 0, W, hdrH, flash ? col::AMBER : col::BG);
+    uint16_t bg = flash ? col::AMBER : theme().header;
+    c.fillRect(0, 0, W, hdrH, bg);
     int mid = hdrH / 2;
     drawSparkle(c, 10, mid, small ? 6 : 7, (online && s.cWork) ? frameNo * 0.08f : 0, col::ORANGE);
     c.setTextFont(2);
@@ -290,135 +313,37 @@ class BuddyUI {
     c.drawString(small ? "Claude" : "Claude Buddy", 21, mid - 8);
     uint16_t sc;
     const char* lbl = apiLabel(&sc);
+    const char* clk = online ? s.clockStr : "--:--";
+    int clockW = c.textWidth(clk, 2);
     c.setTextFont(1);
+    if (small && !strcmp(lbl, "MAJOR OUT")) lbl = "OUTAGE";
     int tw = c.textWidth(lbl) + 14;
-    int px = W - (small ? 40 : 42) - tw;
-    c.fillRoundRect(px, mid - 7, tw, 14, 7, flash ? col::BG : col::PANEL);
+    int px = W - 3 - clockW - 6 - tw;
+    c.fillRoundRect(px, mid - 7, tw, 14, 7, flash ? col::BG : theme().panel);
     c.fillCircle(px + 7, mid, 3, sc);
     c.setTextColor(sc);
     c.drawString(lbl, px + 12, mid - 4);
     c.setTextFont(2);
     c.setTextColor(flash ? col::BG : (online ? col::TEXT : col::DIM));
-    c.drawRightString(online ? s.clockStr : "--:--", W - 3, mid - 8, 2);
+    c.drawRightString(clk, W - 3, mid - 8, 2);
   }
 
-  void drawSky(Canvas& c) {
-    int h = groundY - hdrH;
-    for (int y = 0; y < h; y++) c.drawFastHLine(0, hdrH + y, W, blend(col::SKY1, col::SKY2, y, h));
-    for (int i = 0; i < W / 12; i++) {
-      uint32_t hsh = i * 2654435761u;
-      int sx = hsh % W, sy = hdrH + 3 + (hsh >> 12) % max(1, h - 30);
-      bool tw = ((frameNo / 8 + i) % 7) == 0;
-      c.drawPixel(sx, sy, tw ? col::TEXT : col::DIM);
-    }
-    c.fillRect(0, groundY, W, footY - groundY, col::GROUND);
-    c.drawFastHLine(0, groundY, W, col::GROUND2);
-    for (int x = (frameNo / 2) % 16; x < W; x += 16) c.drawPixel(x, groundY + 4, col::GROUND2);
-  }
-
-  // One helper-bot. (x, gy) = feet centre on the ground line.
-  void drawBit(Canvas& c, int x, int gy, char st, int task, float ph, int dir, bool walking) {
-    using namespace col;
-    bool sleeping = st == 'i';
-    int bob = 0;
-    if (st == 'w' && walking) bob = ((int)(ph * 2) & 1);
-    if (st == 'a') bob = -(int)(fabsf(sinf(ph * 1.6f)) * (small ? 6 : 9));
-    if (sleeping) bob = 4;
-    int cy = gy - 16 + bob;
-
-    if (sleeping) {
-      c.fillRoundRect(x - 9, gy - 3, 7, 3, 1, ORANGE_D);
-      c.fillRoundRect(x + 2, gy - 3, 7, 3, 1, ORANGE_D);
-    } else {
-      int sw = walking ? (int)(sinf(ph * 3.0f) * 3) : 0;
-      c.fillRect(x - 5 + sw, cy + 8, 3, gy - cy - 8, ORANGE_D);
-      c.fillRect(x + 2 - sw, cy + 8, 3, gy - cy - 8, ORANGE_D);
-      c.fillRect(x - 6 + sw, gy - 2, 5, 2, VISOR);
-      c.fillRect(x + 1 - sw, gy - 2, 5, 2, VISOR);
-    }
-
-    int ax = x + (int)(sinf(ph * 1.3f) * 2), ay = cy - 17;
-    c.drawLine(x, cy - 10, ax, ay, ORANGE_D);
-    uint16_t tip = stateColor(st);
-    if (st == 'a' && ((millis() / 200) & 1)) tip = RED;
-    c.fillCircle(ax, ay, 2, tip);
-
-    c.fillCircle(x, cy, 11, ORANGE);
-    c.drawCircle(x, cy, 11, ORANGE_D);
-    c.fillCircle(x - 5, cy - 5, 2, ORANGE_L);
-
-    int vx = x - 7 + dir, vy = cy - 5;
-    c.fillRoundRect(vx, vy, 14, 8, 3, VISOR);
-    bool blink = (((millis() / 100) + (int)(ph * 10)) % 37) == 0;
-    if (sleeping || blink) {
-      c.drawFastHLine(vx + 3, vy + 4, 3, EYE);
-      c.drawFastHLine(vx + 8, vy + 4, 3, EYE);
-    } else {
-      c.fillRect(vx + 3 + dir, vy + 2, 2, 4, EYE);
-      c.fillRect(vx + 9 + dir, vy + 2, 2, 4, EYE);
-    }
-    if (st == 'a') c.drawCircle(x + dir, cy + 6, 1, VISOR);
-    else c.drawFastHLine(x - 2 + dir, cy + 6, 4, ORANGE_D);
-
-    if (sleeping) {
-      c.setTextFont(1);
-      c.setTextColor(DIM);
-      for (int k = 0; k < 3; k++) {
-        float t = fmodf(ph * 0.5f + k * 0.33f, 1.0f);
-        int zy = cy - 14 - (int)(t * 22);
-        if (zy > hdrH) c.drawString("z", x + 10 + (int)(t * 10), zy);
-      }
-    } else if (st == 'a') {
-      int wy = cy - 6 + (int)(sinf(ph * 6) * 3);
-      c.drawLine(x + 10, cy, x + 16, wy - 6, ORANGE_D);
-      c.drawLine(x - 10, cy, x - 15, cy + 5, ORANGE_D);
-      int bx = x - 22, by = max(hdrH + 1, cy - 40);
-      c.fillRoundRect(bx, by, 14, 16, 4, AMBER);
-      c.fillTriangle(bx + 9, by + 15, bx + 14, by + 15, bx + 15, by + 20, AMBER);
-      c.fillRect(bx + 6, by + 3, 2, 7, VISOR);
-      c.fillRect(bx + 6, by + 12, 2, 2, VISOR);
-    } else if (task == 0) {  // carry a crate overhead
-      c.drawLine(x - 9, cy - 3, x - 7, cy - 15, ORANGE_D);
-      c.drawLine(x + 9, cy - 3, x + 7, cy - 15, ORANGE_D);
-      int by = cy - 26;
-      c.fillRect(x - 9, by, 18, 12, CRATE);
-      c.drawRect(x - 9, by, 18, 12, CRATE_D);
-      c.drawLine(x - 9, by, x + 8, by + 11, CRATE_D);
-      c.drawLine(x + 8, by, x - 9, by + 11, CRATE_D);
-    } else if (task == 1) {  // hammering a rock
-      int rx = x + dir * 20;
-      c.fillEllipse(rx, gy - 5, 8, 6, ROCK);
-      c.drawFastHLine(rx - 5, gy - 8, 4, TEXT);
-      float swing = (sinf(ph * 5) + 1) / 2;
-      float ang = -1.9f + swing * 1.9f;
-      int hx = x + dir * 9, hy = cy;
-      int ex = hx + dir * (int)(cosf(ang) * 13), ey = hy + (int)(sinf(ang) * 13);
-      c.drawLine(hx, hy, ex, ey, CRATE_D);
-      c.fillRect(ex - 3, ey - 3, 6, 5, GREY);
-      if (swing > 0.92f)
-        for (int k = 0; k < 4; k++) c.drawPixel(rx + random(-8, 8), gy - 12 - random(0, 8), (k & 1) ? AMBER : TEXT);
-      c.drawLine(x - dir * 9, cy, x - dir * 13, cy + 6, ORANGE_D);
-    } else {  // pushing a cart
-      int cx0 = x + dir * 15;
-      c.drawLine(x + dir * 8, cy, cx0, cy + 2, ORANGE_D);
-      c.drawLine(x + dir * 8, cy + 3, cx0, cy + 2, ORANGE_D);
-      int left = dir > 0 ? cx0 : cx0 - 22;
-      c.fillRect(left, gy - 16, 22, 10, BLUE);
-      c.drawRect(left, gy - 16, 22, 10, BLUE_D);
-      c.fillRect(left + 3, gy - 21, 6, 5, CRATE);
-      c.fillRect(left + 11, gy - 19, 7, 3, ROCK);
-      float wr = ph * 4;
-      for (int k = 0; k < 2; k++) {
-        int wx = left + 5 + k * 12;
-        c.fillCircle(wx, gy - 3, 3, VISOR);
-        c.drawPixel(wx + (int)(cosf(wr) * 2), gy - 3 + (int)(sinf(wr) * 2), GREY);
-      }
-    }
+  void label(Canvas& c, const char* text, int cx, int y, uint16_t color) {
+    c.setTextFont(1);
+    c.setTextColor(col::INK);
+    c.drawCentreString(text, cx + 1, y + 1, 1);
+    c.setTextColor(color);
+    c.drawCentreString(text, cx, y, 1);
   }
 
   void drawBots(Canvas& c, bool online) {
+    CharCtx k;
+    k.gy = groundY;
+    k.top = hdrH;
+    k.small = small;
     if (!online || s.nSess == 0) {
-      drawBit(c, W / 2, groundY, 'i', 0, frameNo * 0.05f, 1, false);
+      k.x = W / 2; k.st = 'i'; k.task = 0; k.ph = frameNo * 0.05f; k.dir = 1; k.walking = false; k.idx = 0;
+      drawCharacter(c, _skin, k);
       return;
     }
     if (nBots != s.nSess) rebuildBots();
@@ -426,24 +351,25 @@ class BuddyUI {
       Bot& b = bots[i];
       bool walking = false;
       float speed = 0.06f;
-      if (b.st == 'w' && b.task != 1 && b.range > 2) {
+      if (b.st == 'w' && walks(b.task) && b.range > 2) {
         walking = true;
         b.x += b.dir * (b.task == 2 ? 0.6f : 0.9f);
         if (b.x > b.home + b.range) { b.x = b.home + b.range; b.dir = -1; }
         if (b.x < b.home - b.range) { b.x = b.home - b.range; b.dir = 1; }
         speed = 0.12f;
-      } else if (b.st == 'w') {
+      } else if (b.st == 'w' || b.st == 'a') {
         speed = 0.10f;
+        if (!walks(b.task) && fabsf(b.x - b.home) > 0.5f) b.x += (b.home - b.x) * 0.1f;
       }
       b.phase += speed;
-      drawBit(c, (int)b.x, groundY, b.st, b.task, b.phase, b.dir, walking);
-      c.setTextFont(1);
-      c.setTextColor(stateColor(b.st));
+      k.x = (int)b.x; k.st = b.st; k.task = b.task; k.ph = b.phase; k.dir = b.dir; k.walking = walking; k.idx = i;
+      drawCharacter(c, _skin, k);
       char lbl[20];
       strlcpy(lbl, s.sess[i].proj, sizeof lbl);
-      int maxw = W / nBots - 4;
+      c.setTextFont(1);
+      int maxw = W / nBots - 8;
       while (strlen(lbl) > 1 && c.textWidth(lbl) > maxw) lbl[strlen(lbl) - 1] = 0;
-      c.drawCentreString(lbl, (int)b.home, groundY + 4, 1);
+      label(c, lbl, (int)b.home, groundY + 4, stateColor(b.st));
     }
   }
 
@@ -459,9 +385,23 @@ class BuddyUI {
     }
   }
 
+  void drawToast(Canvas& c) {
+    if (millis() > toastUntil) return;
+    char t[32];
+    snprintf(t, sizeof t, "Skin: %s", skinName());
+    c.setTextFont(2);
+    int w = c.textWidth(t) + 20, h = 22;
+    int x = (W - w) / 2, y = hdrH + 6;
+    c.fillRoundRect(x, y, w, h, 8, theme().panel);
+    c.drawRoundRect(x, y, w, h, 8, col::ORANGE);
+    c.setTextColor(col::TEXT);
+    c.drawString(t, x + 10, y + 3);
+  }
+
   void drawFooter(Canvas& c, bool online) {
-    c.fillRect(0, footY, W, footH, col::PANEL);
-    c.drawFastHLine(0, footY, W, col::PANEL_LINE);
+    const Theme& t = theme();
+    c.fillRect(0, footY, W, footH, t.panel);
+    c.drawFastHLine(0, footY, W, t.panelLine);
     c.setTextFont(2);
     int x = small ? 5 : 8, y = footY + (small ? 2 : 5);
     int lineGap = small ? 19 : 23;
@@ -473,9 +413,7 @@ class BuddyUI {
       return;
     }
     struct { int n; uint16_t c; const char* l; } p3[] = {
-        {s.cWork, col::GREEN, small ? "work" : "working"},
-        {s.cWait, col::AMBER, small ? "need you" : "need you"},
-        {s.cIdle, col::GREY, "idle"}};
+        {s.cWork, col::GREEN, small ? "work" : "working"}, {s.cWait, col::AMBER, "need you"}, {s.cIdle, col::GREY, "idle"}};
     for (auto& e : p3) {
       c.fillCircle(x + 4, y + 8, 4, e.c);
       char b[24];
@@ -511,7 +449,7 @@ class BuddyUI {
   }
 
   void drawList(Canvas& c, bool online) {
-    c.fillRect(0, hdrH, W, H - hdrH, col::PANEL);
+    c.fillRect(0, hdrH, W, H - hdrH, theme().panel);
     if (!online || s.nSess == 0) {
       c.setTextFont(2);
       c.setTextColor(col::DIM);

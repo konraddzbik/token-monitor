@@ -2,18 +2,20 @@
  * Claude Buddy - Seeed XIAO ESP32-S3 Plus + XIAO 1.47" IPS touch display
  * (JD9853A 172x320, AXS5106L touch). Library: Seeed_GFX2 + ClaudeBuddy.
  *
- * Controls: tap the screen -> session list / scene,
- *           USR1 (D19) -> brightness, USR2 (D15) -> screen on/off.
- * Important messages wake the screen.
+ * Controls: tap the screen -> session list / scene, long-press the screen -> next skin
+ *           USR1 (D19) -> brightness
+ *           USR2 (D15) click -> screen on/off, hold -> next skin
+ * The chosen skin is remembered. Important messages wake the screen.
  */
 #include <Seeed_GFX.h>
 #include "board/boards/XIAO_LCD_Board.h"
 #include "driver/tft/Driver_JD9853A.h"
 #include "panel/Panel_TFT.h"
 #include "touch/Touch_AXS5106L.h"
+#include <Preferences.h>
 #include <ClaudeBuddy.h>
 
-#define FW_VERSION "1.1"
+#define FW_VERSION "1.2"
 
 static constexpr int8_t LCD_RST_PIN = 13;
 static constexpr int8_t LCD_BL_PIN = 12;
@@ -28,6 +30,8 @@ bool touchOk = false;
 
 buddy::BuddyState state;
 buddy::BuddyUI<Seeed_Sprite> ui(state);
+buddy::Button btnA(BTN_A), btnB(BTN_B), tapper(-1, 700);
+Preferences prefs;
 
 uint8_t brightLevels[] = {255, 190, 120, 50};
 int brightIdx = 0;
@@ -38,25 +42,28 @@ void setScreen(bool on) {
   ledcWrite(LCD_BL_PIN, on ? brightLevels[brightIdx] : 0);
 }
 
+void nextSkin() {
+  ui.nextSkin();
+  prefs.putUChar("skin", ui.skin());
+}
+
 void pollInput() {
-  static bool aPrev = true, bPrev = true;
-  static uint32_t lastTouch = 0;
-  bool a = digitalRead(BTN_A), b = digitalRead(BTN_B);
-  if (!a && aPrev) {
+  if (btnA.poll() == buddy::Button::CLICK) {
     brightIdx = (brightIdx + 1) % sizeof(brightLevels);
     setScreen(true);
   }
-  if (!b && bPrev) setScreen(!screenOn);
-  aPrev = a;
-  bPrev = b;
+  int b = btnB.poll();
+  if (b == buddy::Button::CLICK) setScreen(!screenOn);
+  if (b == buddy::Button::HOLD) { setScreen(true); nextSkin(); }
 
   int32_t x, y;
-  if (touchOk && display.getTouch(&x, &y)) {
-    if (millis() - lastTouch > 400) {
-      if (!screenOn) setScreen(true);
-      else ui.toggleView();
-    }
-    lastTouch = millis();
+  bool touching = touchOk && display.getTouch(&x, &y);
+  int t = tapper.update(touching);
+  if (t == buddy::Button::CLICK) {
+    if (!screenOn) setScreen(true);
+    else ui.toggleView();
+  } else if (t == buddy::Button::HOLD && screenOn) {
+    nextSkin();
   }
 }
 
@@ -72,6 +79,8 @@ void setup() {
   ledcAttach(LCD_BL_PIN, 5000, 8);
   if (!fb.createSprite(display, display.width(), display.height())) Serial.println("sprite alloc failed");
   ui.begin(display.width(), display.height());
+  prefs.begin("buddy");
+  ui.setSkin(prefs.getUChar("skin", 0));
   setScreen(true);
   Serial.printf("HELLO buddy %s xiao_esp32s3_147 %dx%d touch=%d\n", FW_VERSION, display.width(),
                 display.height(), touchOk);

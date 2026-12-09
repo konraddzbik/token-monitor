@@ -10,7 +10,7 @@
 ![Host](https://img.shields.io/badge/host-macOS-5aa0ff?style=flat-square)
 ![Claude Code](https://img.shields.io/badge/Claude%20Code-hooks-d97757?style=flat-square)
 
-<img src="docs/preview.svg" alt="Claude Buddy display preview" width="640"/>
+<img src="docs/skins/bits.gif" alt="Claude Buddy - Bits skin" width="640"/>
 
 </div>
 
@@ -20,10 +20,21 @@
 
 | Device | Screen | Controls | Extras |
 |---|---|---|---|
-| **Seeed XIAO ESP32-S3 Plus** + XIAO 1.47" IPS touch display | 320×172, JD9853A | tap = session list · USR1 = brightness · USR2 = screen on/off | |
-| **M5StickC Plus** | 240×135, ST7789v2 | M5 button = session list · side button = brightness (hold 1 s = sound on/off) · power button = screen on/off | 🔔 buzzer chirps on *needs you* / *done* · 🔴 LED blinks while a session needs you |
+| **Seeed XIAO ESP32-S3 Plus** + XIAO 1.47" IPS touch display | 320×172, JD9853A | tap = session list · long-press screen or hold USR2 = next skin · USR1 = brightness · USR2 = screen on/off | |
+| **M5StickC Plus** | 240×135, ST7789v2 | M5 button = session list (hold = next skin) · side button = brightness (hold 1 s = sound on/off) · power button = screen on/off | 🔔 buzzer chirps on *needs you* / *done* · 🔴 LED blinks while a session needs you |
 
 You can plug in several at once. The bridge drives every connected board.
+
+## 🎨 Skins
+
+Four skins, each with its own palette, scenery and characters. Switch with a long-press (see controls above); the board remembers your choice. All characters are original designs made for this project.
+
+| | |
+|---|---|
+| <img src="docs/skins/bits.gif" width="380"/><br/>**Bits**: clay-orange helper robots on a night building site. They carry crates, hammer rocks and push carts. | <img src="docs/skins/blobs.gif" width="380"/><br/>**Blobs**: jelly blobs in a pastel candy meadow. They juggle, bounce on a trampoline and type on tiny laptops. When they need you they wobble and sweat. When idle they melt into a puddle and blow a bubble. |
+| <img src="docs/skins/spuds.gif" width="380"/><br/>**Spuds**: potato dudes with mustaches and hats at sunset. They lift dumbbells (and turn red), run in a hamster wheel and dance disco. When they need you they panic. When idle they snore lying down. | <img src="docs/skins/boos.gif" width="380"/><br/>**Boos**: little ghosts under a purple moon. They carry lanterns, type code that floats away and stir a cauldron. When they need you they ask "BOO?". When idle they nap in a nightcap. |
+
+Previews are rendered from the real firmware drawing code by `tools/sim/render.sh`, so no hardware is needed to design a skin.
 
 ## ✨ What it does
 
@@ -80,8 +91,8 @@ Or skip the toolchain and flash a prebuilt image from the [latest release](https
 
 ```bash
 pip install esptool
-esptool --chip esp32s3 write-flash 0x0 claude-buddy-xiao-esp32s3-147-v1.1.0.bin
-esptool --chip esp32 -b 115200 write-flash 0x0 claude-buddy-m5stickc-plus-v1.1.0.bin
+esptool --chip esp32s3 write-flash 0x0 claude-buddy-xiao-esp32s3-147-v1.2.0.bin
+esptool --chip esp32 -b 115200 write-flash 0x0 claude-buddy-m5stickc-plus-v1.2.0.bin
 ```
 
 Start a Claude Code session and your first Bit wakes up. 🤖
@@ -108,13 +119,13 @@ host/
   bridge.py        aggregator + status poller + serial streamer
   install.sh       venv, hook registration (merged, with backup), launchd agent
 firmware/
-  libraries/ClaudeBuddy/   shared core: protocol, state, Bits, layout + renderer
+  libraries/ClaudeBuddy/   shared core: protocol, state, layout + renderer, skins (BuddySkins.h)
   xiao_esp32s3_147/        device sketch: XIAO ESP32-S3 Plus + 1.47" touch display
   m5stickc_plus/           device sketch: M5StickC Plus (AXP192, buzzer, LED)
   flash.sh                 build & upload: flash.sh [device] [--build-only]
   seeed_gfx2-idf6.patch   lets Seeed_GFX2 build on esp32 core 4.x / ESP-IDF 6
-docs/
-  preview.svg      the picture at the top of this page
+tools/sim/                 desktop simulator: renders the firmware UI to PNG/GIF (docs/skins)
+docs/skins/                skin previews
 ```
 
 ## 🛠️ Troubleshooting
@@ -168,7 +179,8 @@ Restoring the backup also undoes any other changes made to `settings.json` after
 
 - [x] M5StickC Plus
 - [ ] More boards and displays (round displays, e-paper, larger TFTs). A new board is a ~100-line sketch on top of `ClaudeBuddy`.
-- [ ] Alternative designs and themes for the Bits
+- [x] Skins: Bits, Blobs, Spuds, Boos
+- [ ] Seasonal skins, and picking the skin from the Mac
 - [ ] Tap a session to bring its terminal to the front
 - [ ] Token and usage stats per session
 - [ ] Linux / Windows bridge
@@ -176,7 +188,7 @@ Restoring the backup also undoes any other changes made to `settings.json` after
 ---
 
 <div align="center">
-<sub>Built with Claude Code · The Bits are original characters made for this project</sub>
+<sub>Built with Claude Code · All characters are original designs made for this project</sub>
 </div>
 
 ## ➕ Adding a new device
@@ -192,3 +204,10 @@ Restoring the backup also undoes any other changes made to `settings.json` after
    ```
 2. Add a `case` to `firmware/flash.sh` with the board's FQBN and port pattern.
 3. If the board uses a USB-UART bridge, make sure `host/bridge.py` (`is_buddy_port`) recognizes it.
+
+## 🎭 Adding a skin
+
+1. Add an entry to `SkinId` and `THEMES` in `firmware/libraries/ClaudeBuddy/src/BuddySkins.h` (palette for sky, ground, header and panels).
+2. Add a scenery `case` in `drawScenery()`, and a `drawXxxChar(c, CharCtx)` renderer that handles `st` = `w`/`a`/`i` and working `task` 0–2.
+3. Hook it into `drawCharacter()` (and `walks()` in `ClaudeBuddy.h` if its animations move around).
+4. Run `tools/sim/render.sh` and look at `docs/skins/`.
