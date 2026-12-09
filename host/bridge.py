@@ -27,6 +27,7 @@ SESS = os.path.join(BASE, "sessions")
 EVENTS = os.path.join(BASE, "events.jsonl")
 STATUS_URL = "https://status.claude.com/api/v2/summary.json"
 ESPRESSIF_VID = 0x303A
+UART_BRIDGE_VIDS = {0x0403, 0x1A86, 0x10C4}  # FTDI, WCH (CH9102), Silicon Labs
 
 STALE_WORKING = 20 * 60   # a 'working' session silent this long is treated as idle
 DROP_IDLE = 8 * 3600      # forget sessions untouched this long (crashed / closed without SessionEnd)
@@ -118,11 +119,35 @@ class EventTail:
             self.pos = f.tell()
 
 
-def find_port():
-    for p in serial.tools.list_ports.comports():
-        if p.vid == ESPRESSIF_VID:
-            return p.device
-    return None
+def is_buddy_port(p):
+    """Boards we drive: native-USB Espressif chips, and M5Stack devices behind
+    a USB-UART bridge (FTDI / CH9102 / CP210x) that identify as M5Stack.
+    Extra ports can be forced with CLAUDE_BUDDY_PORTS=/dev/cu.a,/dev/cu.b"""
+    forced = [x for x in os.environ.get("CLAUDE_BUDDY_PORTS", "").split(",") if x]
+    if p.device in forced:
+        return True
+    if not p.device.startswith("/dev/cu."):
+        return False
+    if p.vid == ESPRESSIF_VID:
+        return True
+    ident = " ".join(filter(None, [p.manufacturer, p.product, p.description])).lower()
+    return p.vid in UART_BRIDGE_VIDS and "m5" in ident
+
+
+def find_ports():
+    return sorted(p.device for p in serial.tools.list_ports.comports() if is_buddy_port(p))
+
+
+def open_port(dev):
+    # Open with DTR/RTS de-asserted: on boards with the classic auto-reset
+    # circuit (M5StickC, most UART-bridge ESP32 boards) asserting them would
+    # reset the chip or hold it in the bootloader.
+    ser = serial.Serial()
+    ser.port, ser.baudrate, ser.timeout, ser.write_timeout = dev, 115200, 0, 1
+    ser.dtr = False
+    ser.rts = False
+    ser.open()
+    return ser
 
 
 def frame():
@@ -142,39 +167,41 @@ def main():
     os.makedirs(SESS, exist_ok=True)
     threading.Thread(target=poll_status, daemon=True).start()
     tail = EventTail()
-    ser = None
-    sent_hello = False
+    devices = {}  # port -> {"ser": Serial, "hello": bool}
+    last_scan = 0
+    host = ascii(os.uname().nodename.split(".")[0], 30)
     while True:
-        try:
-            if ser is None:
-                port = find_port()
-                if not port:
-                    time.sleep(2)
+        if time.time() - last_scan > 2:
+            last_scan = time.time()
+            for dev in find_ports():
+                if dev in devices:
                     continue
-                ser = serial.Serial(port, 115200, timeout=0, write_timeout=1)
-                sent_hello = False
-                print("connected", port, flush=True)
-            tail.poll()
-            out = frame()
-            if not sent_hello:
-                out.append("M i|Connected to %s" % ascii(os.uname().nodename.split(".")[0], 30))
-                sent_hello = True
-            while pending:
-                lvl, text = pending.pop(0)
-                out.append("M %s|%s" % (lvl, ascii(text, 90)))
-            ser.write(("\n".join(out) + "\n").encode())
-            data = ser.read(4096)
-            if b"HELLO" in data:  # device rebooted: resend greeting
-                sent_hello = False
-            time.sleep(0.5)
-        except (serial.SerialException, OSError) as e:
-            print("serial error:", e, flush=True)
+                try:
+                    devices[dev] = {"ser": open_port(dev), "hello": False}
+                    print("connected", dev, flush=True)
+                except (serial.SerialException, OSError) as e:
+                    print("open failed", dev, e, flush=True)
+        tail.poll()
+        out = frame()
+        msgs = ["M %s|%s" % (lvl, ascii(text, 90)) for lvl, text in pending]
+        pending.clear()
+        for dev, d in list(devices.items()):
+            lines = list(out)
+            if not d["hello"]:
+                lines.append("M i|Connected to %s" % host)
+                d["hello"] = True
             try:
-                ser and ser.close()
-            except Exception:
-                pass
-            ser = None
-            time.sleep(2)
+                d["ser"].write(("\n".join(lines + msgs) + "\n").encode())
+                if b"HELLO" in d["ser"].read(4096):  # device rebooted: greet again
+                    d["hello"] = False
+            except (serial.SerialException, OSError) as e:
+                print("disconnected", dev, e, flush=True)
+                try:
+                    d["ser"].close()
+                except Exception:
+                    pass
+                del devices[dev]
+        time.sleep(0.5)
 
 
 if __name__ == "__main__":

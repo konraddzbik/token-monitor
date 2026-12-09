@@ -1,10 +1,27 @@
 #!/bin/bash
-# Build and flash Claude Buddy to a XIAO ESP32-S3 Plus (1.47" touch display).
+# Build and flash Claude Buddy.
+#   firmware/flash.sh [device] [--build-only]
+# Devices:
+#   xiao_esp32s3_147   Seeed XIAO ESP32-S3 Plus + XIAO 1.47" touch display (default)
+#   m5stickc_plus      M5StickC Plus
+# Override the serial port with PORT=/dev/cu.xxx
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
+DEVICE="${1:-xiao_esp32s3_147}"
+BUILD_ONLY="${2:-}"
 LIB="$HERE/.lib/Seeed_GFX2"
-# On this board CDCOnBoot=default means "Enabled" (Serial over USB).
-FQBN="esp32:esp32:XIAO_ESP32S3_Plus:USBMode=hwcdc,CDCOnBoot=default,PSRAM=opi"
+
+case "$DEVICE" in
+  xiao_esp32s3_147)
+    # On this board CDCOnBoot=default means "Enabled" (Serial over USB).
+    FQBN="esp32:esp32:XIAO_ESP32S3_Plus:USBMode=hwcdc,CDCOnBoot=default,PSRAM=opi"
+    PORT_GLOB="/dev/cu.usbmodem*" ;;
+  m5stickc_plus)
+    # its FTDI link drops data at 1.5 Mbaud on some units
+    FQBN="esp32:esp32:m5stack_stickc_plus:UploadSpeed=115200"
+    PORT_GLOB="/dev/cu.usbserial-*" ;;
+  *) echo "unknown device: $DEVICE (xiao_esp32s3_147 | m5stickc_plus)"; exit 1 ;;
+esac
 
 arduino-cli config init >/dev/null 2>&1 || true
 arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json 2>/dev/null || true
@@ -15,11 +32,14 @@ if [ ! -d "$LIB" ]; then
   git -C "$LIB" apply "$HERE/seeed_gfx2-idf6.patch" || echo "patch not applied (already fixed upstream?)"
 fi
 
-PORT="${PORT:-$(ls /dev/cu.usbmodem* 2>/dev/null | head -1)}"
+OUT="$HERE/build/$DEVICE"
+arduino-cli compile --fqbn "$FQBN" --library "$LIB" --library "$HERE/libraries/ClaudeBuddy" \
+  --output-dir "$OUT" "$HERE/$DEVICE"
+[ "$BUILD_ONLY" = "--build-only" ] && { echo "built: $OUT/$DEVICE.ino.merged.bin"; exit 0; }
+
+PORT="${PORT:-$(ls $PORT_GLOB 2>/dev/null | head -1)}"
+[ -n "$PORT" ] || { echo "no $DEVICE found on $PORT_GLOB (set PORT=...)"; exit 1; }
 # the bridge holds the port open; pause it while flashing
 launchctl bootout "gui/$(id -u)/com.claude-buddy.bridge" 2>/dev/null && RESTART=1 || RESTART=0
-arduino-cli compile --fqbn "$FQBN" --library "$LIB" "$HERE/claude_buddy"
-arduino-cli upload --fqbn "$FQBN" -p "$PORT" "$HERE/claude_buddy"
-if [ "$RESTART" = 1 ]; then
-  launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.claude-buddy.bridge.plist"
-fi
+trap '[ "$RESTART" = 1 ] && launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.claude-buddy.bridge.plist"' EXIT
+arduino-cli upload --fqbn "$FQBN" -p "$PORT" --input-dir "$OUT" "$HERE/$DEVICE"

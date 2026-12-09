@@ -5,8 +5,8 @@
 **A tiny desk display that shows what all your Claude Code sessions are doing,<br/>with a crew of little helper-bots that get to work whenever Claude does.**
 
 [![Release](https://img.shields.io/github/v/release/konraddzbik/token-monitor?style=flat-square&color=d97757)](https://github.com/konraddzbik/token-monitor/releases)
-![Platform](https://img.shields.io/badge/board-XIAO%20ESP32--S3%20Plus-ffb828?style=flat-square)
-![Display](https://img.shields.io/badge/display-1.47%22%20IPS%20touch-50dc78?style=flat-square)
+![XIAO](https://img.shields.io/badge/XIAO%20ESP32--S3%20Plus-1.47%22%20touch-ffb828?style=flat-square)
+![M5StickC Plus](https://img.shields.io/badge/M5StickC%20Plus-1.14%22-50dc78?style=flat-square)
 ![Host](https://img.shields.io/badge/host-macOS-5aa0ff?style=flat-square)
 ![Claude Code](https://img.shields.io/badge/Claude%20Code-hooks-d97757?style=flat-square)
 
@@ -15,6 +15,15 @@
 </div>
 
 ---
+
+## 🖥️ Supported devices
+
+| Device | Screen | Controls | Extras |
+|---|---|---|---|
+| **Seeed XIAO ESP32-S3 Plus** + XIAO 1.47" IPS touch display | 320×172, JD9853A | tap = session list · USR1 = brightness · USR2 = screen on/off | |
+| **M5StickC Plus** | 240×135, ST7789v2 | M5 button = session list · side button = brightness (hold 1 s = sound on/off) · power button = screen on/off | 🔔 buzzer chirps on *needs you* / *done* · 🔴 LED blinks while a session needs you |
+
+You can plug in several at once. The bridge drives every connected board.
 
 ## ✨ What it does
 
@@ -33,8 +42,8 @@ Around the scene:
   - `DONE token-monitor: finished in 3m12s` 🎉, with confetti
   - `NEEDS YOU pr-pulse: Claude needs your permission to use Bash`
   - `STATUS Elevated errors on Claude Opus`
-- **Tap the screen** for a session list showing each session's current tool or detail.
-- **Buttons:** **USR1** cycles brightness and **USR2** turns the screen on or off. Important messages wake the screen.
+- **Session list** (tap / M5 button) shows each session's current tool or detail.
+- Important messages wake the screen.
 
 ## 🧩 How it works
 
@@ -51,26 +60,28 @@ flowchart LR
 ```
 
 1. **Hooks:** `SessionStart`, `UserPromptSubmit`, `Pre/PostToolUse`, `Notification`, `Stop` and `SessionEnd` call `hook.py`. It writes one small JSON file per session and never blocks Claude: it is fast, swallows every error and always exits 0.
-2. **Bridge:** `bridge.py` runs as a launchd agent. It combines the sessions, drops stale ones, polls the status page and streams a snapshot to the board twice a second. It finds the board by its Espressif USB ID and reconnects when you replug it.
-3. **Firmware:** draws a full 320×172 frame into a PSRAM sprite at about 30 fps with [Seeed_GFX2](https://github.com/Seeed-Studio/Seeed_GFX2) and pushes it over SPI.
+2. **Bridge:** `bridge.py` runs as a launchd agent. It combines the sessions, drops stale ones, polls the status page and streams a snapshot to **every connected board** twice a second. It finds boards by USB ID: native Espressif USB, or an FTDI/CH9102/CP210x bridge that reports itself as M5Stack. Extra ports can be forced with `CLAUDE_BUDDY_PORTS`. It reconnects when you replug a board.
+3. **Firmware:** the shared `ClaudeBuddy` library parses the protocol and draws a full frame into an off-screen sprite at about 30 fps. Its layout adapts to the screen size. Each device sketch only initializes its hardware: display through [Seeed_GFX2](https://github.com/Seeed-Studio/Seeed_GFX2), plus buttons, touch, backlight and buzzer.
 
 ## 🚀 Quick start
 
-**You need:** a Mac, Python 3, [`arduino-cli`](https://arduino.github.io/arduino-cli/) (`brew install arduino-cli`) and the board plugged in over USB-C.
+**You need:** a Mac, Python 3, [`arduino-cli`](https://arduino.github.io/arduino-cli/) (`brew install arduino-cli`) and a supported board plugged in over USB-C.
 
 ```bash
 git clone https://github.com/konraddzbik/token-monitor.git
 cd token-monitor
 
 host/install.sh      # hooks + bridge (runs at login)
-firmware/flash.sh    # build & flash (first run downloads the ESP32 toolchain, ~2 GB)
+firmware/flash.sh                  # XIAO ESP32-S3 + 1.47" (first run downloads the ESP32 toolchain, ~2 GB)
+firmware/flash.sh m5stickc_plus    # M5StickC Plus
 ```
 
-Or skip the toolchain and flash the prebuilt image from the [latest release](https://github.com/konraddzbik/token-monitor/releases/latest):
+Or skip the toolchain and flash a prebuilt image from the [latest release](https://github.com/konraddzbik/token-monitor/releases/latest):
 
 ```bash
 pip install esptool
-esptool --chip esp32s3 write-flash 0x0 claude-buddy-xiao-esp32s3-147-v1.0.0.bin
+esptool --chip esp32s3 write-flash 0x0 claude-buddy-xiao-esp32s3-147-v1.1.0.bin
+esptool --chip esp32 -b 115200 write-flash 0x0 claude-buddy-m5stickc-plus-v1.1.0.bin
 ```
 
 Start a Claude Code session and your first Bit wakes up. 🤖
@@ -97,8 +108,10 @@ host/
   bridge.py        aggregator + status poller + serial streamer
   install.sh       venv, hook registration (merged, with backup), launchd agent
 firmware/
-  claude_buddy/    Arduino sketch for XIAO ESP32-S3 Plus + 1.47" touch display
-  flash.sh         build & upload (pauses the bridge while flashing)
+  libraries/ClaudeBuddy/   shared core: protocol, state, Bits, layout + renderer
+  xiao_esp32s3_147/        device sketch: XIAO ESP32-S3 Plus + 1.47" touch display
+  m5stickc_plus/           device sketch: M5StickC Plus (AXP192, buzzer, LED)
+  flash.sh                 build & upload: flash.sh [device] [--build-only]
   seeed_gfx2-idf6.patch   lets Seeed_GFX2 build on esp32 core 4.x / ESP-IDF 6
 docs/
   preview.svg      the picture at the top of this page
@@ -109,7 +122,9 @@ docs/
 <details>
 <summary><b>The screen still shows the factory demo</b></summary>
 
-The firmware isn't flashed yet. Run `firmware/flash.sh`. If the upload can't find the port, set it yourself with `PORT=/dev/cu.usbmodemXXXX firmware/flash.sh`.
+The firmware isn't flashed yet. Run `firmware/flash.sh <device>`. If the upload can't find the port, set it yourself with `PORT=/dev/cu.xxx firmware/flash.sh <device>`.
+
+Back up the original firmware first if you want to keep it: `esptool -p <port> read-flash 0 0x400000 backup.bin`. On the M5StickC Plus add `--no-stub` if the read stops with *Corrupt data*.
 </details>
 
 <details>
@@ -132,7 +147,7 @@ Sessions started **before** `install.sh` don't have the hooks yet, so restart th
 <details>
 <summary><b>Picture is upside down / colors look wrong</b></summary>
 
-Change `display.setRotation(1)` to `3` in `claude_buddy.ino`, or the palette in `initPalette()`, then flash again.
+Change `display.setRotation(1)` to `3` in the device sketch, then flash again. Colors live in `firmware/libraries/ClaudeBuddy/src/ClaudeBuddy.h` (`namespace col`).
 </details>
 
 <details>
@@ -151,7 +166,8 @@ Restoring the backup also undoes any other changes made to `settings.json` after
 
 ## 🗺️ Roadmap
 
-- [ ] More boards and displays (round displays, e-paper, larger TFTs). They reuse the same host and protocol.
+- [x] M5StickC Plus
+- [ ] More boards and displays (round displays, e-paper, larger TFTs). A new board is a ~100-line sketch on top of `ClaudeBuddy`.
 - [ ] Alternative designs and themes for the Bits
 - [ ] Tap a session to bring its terminal to the front
 - [ ] Token and usage stats per session
@@ -162,3 +178,17 @@ Restoring the backup also undoes any other changes made to `settings.json` after
 <div align="center">
 <sub>Built with Claude Code · The Bits are original characters made for this project</sub>
 </div>
+
+## ➕ Adding a new device
+
+1. Create `firmware/<device>/<device>.ino`. Initialize the display, create a full-screen sprite, then do:
+
+   ```cpp
+   buddy::BuddyState state;
+   buddy::BuddyUI<YourCanvas> ui(state);   // any TFT_eSPI-style canvas
+   ui.begin(width, height);
+   // loop: state.feed(Serial); ui.render(canvas); canvas.pushSprite(0, 0);
+   //       ui.toggleView() on your "list" button; ui.takeEvents() for sound / LED / wake
+   ```
+2. Add a `case` to `firmware/flash.sh` with the board's FQBN and port pattern.
+3. If the board uses a USB-UART bridge, make sure `host/bridge.py` (`is_buddy_port`) recognizes it.
